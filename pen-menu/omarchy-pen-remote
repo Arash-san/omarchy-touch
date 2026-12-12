@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""omarchy-pen-remote: the Lenovo Tab Pen Plus button as a remote, as on Android.
+
+The pen pairs over Bluetooth LE and sends its button gestures as HID reports
+(report 2: bit 0 click, bit 1 double click, bit 2 triple click, bit 3 press
+and hold). This kernel has no uhid, so BlueZ cannot make an input device of
+it; this service reads the report over D-Bus and acts on it:
+
+  mode "slides" (default): click = next slide, double = previous slide
+  mode "media":            click = play/pause, double = next track, triple = previous
+  both:                    hold = open the pen toolbox (arash.pen)
+
+The mode is "penButton" in ~/.config/omarchy-touch/tablet.json. The
+service also keeps the pen connected: it reconnects whenever the pen is in
+reach again.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+import dbus
+import dbus.mainloop.glib
+from evdev import UInput, ecodes as e
+from gi.repository import GLib
+
+import pwd
+
+USER = os.environ.get("OMARCHY_TOUCH_USER") or pwd.getpwuid(1000).pw_name
+CONF = os.path.join(pwd.getpwnam(USER).pw_dir, ".config/omarchy-touch/tablet.json")
+MACFILE = "/var/lib/omarchy-bt/pen-mac"
+PEN_NAME = "Lenovo Tab Pen Plus"
+HID_REPORT = "00002a4d-0000-1000-8000-00805f9b34fb"
+RETRY_S = 20
+
+CLICK, DOUBLE, TRIPLE, HOLD = 0x01, 0x02, 0x04, 0x08
+KEYS = {
+    "slides": {CLICK: e.KEY_PAGEDOWN, DOUBLE: e.KEY_PAGEUP},
+    "media": {CLICK: e.KEY_PLAYPAUSE, DOUBLE: e.KEY_NEXTSONG, TRIPLE: e.KEY_PREVIOUSSONG},
+}
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SystemBus()
+ui = UInput({e.EV_KEY: sorted({k for m in KEYS.values() for k in m.values()})},
+            name="Omarchy pen remote")
+
+state = {"dev": None, "report": None, "connecting": False, "last": (0, 0.0)}
+
+
+def objects():
+    om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+    return om.GetManagedObjects()
+
+
+def find_pen(om):
+    mac = ""
+    try:
+        mac = open(MACFILE).read().strip().upper()
+    except OSError:
+        pass
+    for path, ifs in om.items():
+        d = ifs.get("org.bluez.Device1")
+        if not d:
+            continue
+        if (mac and str(d.get("Address", "")).upper() == mac) or \
+           (not mac and d.get("Paired") and str(d.get("Name", "")) == PEN_NAME):
+            return path, d
+    return None, None
+
+
+def mode():
+    try:
+        m = json.load(open(CONF)).get("penButton", "slides")
+        return m if m in KEYS else "slides"
+    except Exception:
+        return "slides"
+
+
+def session_env():
+    """The desktop session's environment, taken from the user's Hyprland."""
+    uid = subprocess.run(["id", "-u", USER], capture_output=True, text=True).stdout.strip()
+    pid = subprocess.run(["pgrep", "-u", uid, "-x", "Hyprland"], capture_output=True, text=True).stdout.split()
+    env = {}
+    if pid:
+        try:
+            for kv in open(f"/proc/{pid[0]}/environ", "rb").read().split(b"\0"):
+                k, _, v = kv.decode(errors="replace").partition("=")
+                if k:
+                    env[k] = v
+        except OSError:
+            pass
+    rt = f"/run/user/{uid}"
+    env.setdefault("XDG_RUNTIME_DIR", rt)
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={rt}/bus")
+    env.setdefault("OMARCHY_PATH", "/usr/share/omarchy")
+    env.setdefault("HOME", pwd.getpwnam(USER).pw_dir)
+    env["PATH"] = "/usr/local/bin:" + env.get("PATH", "/usr/bin:/bin")
+    try:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = sorted(os.listdir(f"{rt}/hypr"))[0]
+    except OSError:
+        pass
+    return env
+
+
+def as_user(*cmd):
+    env = session_env()
+    subprocess.Popen(["runuser", "-u", USER, "--", "env", *[f"{k}={v}" for k, v in env.items()], *cmd],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def tap(key):
+    ui.write(e.EV_KEY, key, 1)
+    ui.syn()
+    ui.write(e.EV_KEY, key, 0)
+    ui.syn()
+
+
+def on_report(value):
+    data = bytes(value)
+    if len(data) >= 2 and data[0] == 2:
+        bits = data[1]
+    elif len(data) == 1:
+        bits = data[0]
+    else:
+        return
+    if not bits:
+        return
+    # the pen can repeat a notification; one gesture acts once
+    now = time.monotonic()
+    if state["last"][0] == bits and now - state["last"][1] < 0.15:
+        return
+    state["last"] = (bits, now)
+    m = mode()
+    log("button", hex(bits), m)
+    if bits & HOLD:
+        as_user("omarchy-shell", "arash.pen", "toggle")
+        return
+    for g in (CLICK, DOUBLE, TRIPLE):
+        if bits & g and g in KEYS[m]:
+            tap(KEYS[m][g])
+            return
+
+
+def subscribe():
+    """Start notifications on the HID report once the pen's services are known."""
+    dev = state["dev"]
+    if not dev:
+        return
+    for path, ifs in objects().items():
+        c = ifs.get("org.bluez.GattCharacteristic1")
+        if c and path.startswith(dev + "/") and str(c["UUID"]) == HID_REPORT and "notify" in c["Flags"]:
+            if state["report"] == path:
+                return
+            try:
+                dbus.Interface(bus.get_object("org.bluez", path), "org.bluez.GattCharacteristic1").StartNotify()
+                state["report"] = path
+                log("listening on", path.rsplit("/", 2)[-2:])
+            except dbus.DBusException as ex:
+                log("notify failed:", ex.get_dbus_name())
+            return
+
+
+def on_props(iface, changed, invalidated, path=None):
+    if iface == "org.bluez.GattCharacteristic1" and path == state["report"] and "Value" in changed:
+        on_report(changed["Value"])
+    elif iface == "org.bluez.Device1" and path == state["dev"]:
+        if changed.get("ServicesResolved"):
+            log("pen connected")
+            subscribe()
+        if "Connected" in changed and not changed["Connected"]:
+            log("pen disconnected")
+            state["report"] = None
+
+
+def keep_connected():
+    om = objects()
+    path, d = find_pen(om)
+    if not path:
+        return True
+    if state["dev"] != path:
+        state["dev"], state["report"] = path, None
+    if d.get("Connected"):
+        if d.get("ServicesResolved") and not state["report"]:
+            subscribe()
+        return True
+    if state["connecting"]:
+        return True
+    state["connecting"] = True
+
+    def done(*_):
+        state["connecting"] = False
+
+    dbus.Interface(bus.get_object("org.bluez", path), "org.bluez.Device1").Connect(
+        reply_handler=done, error_handler=done, timeout=RETRY_S)
+    return True
+
+
+bus.add_signal_receiver(on_props, dbus_interface="org.freedesktop.DBus.Properties",
+                        signal_name="PropertiesChanged", path_keyword="path", bus_name="org.bluez")
+# bluetoothd restarts: start over
+bus.add_signal_receiver(lambda *a: state.update(report=None, connecting=False),
+                        dbus_interface="org.freedesktop.DBus", signal_name="NameOwnerChanged",
+                        arg0="org.bluez")
+
+keep_connected()
+GLib.timeout_add_seconds(RETRY_S, keep_connected)
+log("pen remote ready, mode", mode())
+try:
+    GLib.MainLoop().run()
+except KeyboardInterrupt:
+    sys.exit(0)

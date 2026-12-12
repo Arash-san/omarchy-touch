@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "arash.settings",
+  "name": "Omarchy Settings",
+  "version": "1.0.0",
+  "author": "Arash Ahmadi",
+  "license": "MIT",
+  "description": "Touch-friendly Omarchy Settings plugin: Lock Screen (9-dot pattern, PIN, password), Fingerprint manager, Display & Themes, Touch & Workspace, and Network & System.",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Settings.qml"
+  }
+}

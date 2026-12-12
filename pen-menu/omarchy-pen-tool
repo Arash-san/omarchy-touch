@@ -1,0 +1,128 @@
+#!/bin/bash
+# omarchy-pen-tool: the actions behind the pen button's toolbox (arash.pen),
+# after Lenovo's pen tool box on Android.
+#
+#   omarchy-pen-tool jot        Easy Jot: write on top of the whole screen (satty)
+#   omarchy-pen-tool shot       Partial screenshot: drag an area, saved + copied
+#   omarchy-pen-tool lens       Circle to Search: drag an area, search it with Google Lens
+#   omarchy-pen-tool zoom       Magnifying glass: zoom around the pointer on/off
+#   omarchy-pen-tool note       New note in Sepia
+#   omarchy-pen-tool pick       Pick a colour from the screen (copied as hex)
+#   omarchy-pen-tool holdclick  Press and hold for right click: on/off (tablet.json)
+#   omarchy-pen-tool button     Pen button (Bluetooth): slides <-> media
+#   omarchy-pen-tool cancel     Stops a running picker, area selection or jot
+#   omarchy-pen-tool state      Prints the toggles as JSON, for the toolbox
+#
+# Pickers grab the whole screen and only Escape cancels them, which a tablet
+# has no key for: each one also ends by itself, and "cancel" (the pen button)
+# stops it at once.
+set -u
+
+SHOTS="${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots"
+CONF="$HOME/.config/omarchy-touch/tablet.json"
+SEPIA="chrome-fjkihfachclmafbfjbccjhohklbmnblj-Default"
+stamp() { date +%Y-%m-%d_%H-%M-%S; }
+note() { notify-send -a "Pen" -i "${2:-input-tablet}" "Pen" "$1" 2>/dev/null; }
+
+# the toolbox fades out first, so it is not in the picture
+settle() { sleep 0.35; }
+
+case "${1:-}" in
+  jot)
+    settle
+    mkdir -p "$SHOTS"
+    tmp=$(mktemp --suffix=.png)
+    grim "$tmp" || exit 1
+    satty --filename "$tmp" --fullscreen --initial-tool brush --early-exit \
+      --copy-command wl-copy --output-filename "$SHOTS/Jot_$(stamp).png" \
+      --actions-on-escape exit --title "Easy Jot"
+    rm -f "$tmp"
+    ;;
+  shot)
+    settle
+    mkdir -p "$SHOTS"
+    geo=$(timeout 30 slurp -d) || exit 0
+    out="$SHOTS/Screenshot_$(stamp).png"
+    grim -g "$geo" "$out" || exit 1
+    wl-copy < "$out"
+    note "Screenshot saved and copied" "$out"
+    ;;
+  lens)
+    settle
+    geo=$(timeout 30 slurp -d) || exit 0
+    tmp=$(mktemp --suffix=.png)
+    grim -g "$geo" "$tmp" || exit 1
+    page=$(mktemp --suffix=.html)
+    # a page that hands the picture to Google Lens the way its own upload button does
+    {
+      echo '<!doctype html><meta charset="utf-8"><title>Searching with Google Lens</title>'
+      echo '<body style="font:16px sans-serif;background:#111;color:#ddd;display:grid;place-items:center;height:100vh;margin:0">Searching with Google Lens…'
+      echo '<form id="f" method="POST" enctype="multipart/form-data" action="https://lens.google.com/v3/upload"><input type="file" name="encoded_image" id="i" hidden></form>'
+      printf '<script>const b64="%s";' "$(base64 -w0 "$tmp")"
+      echo 'const bin=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));const dt=new DataTransfer();dt.items.add(new File([bin],"area.png",{type:"image/png"}));'
+      echo 'document.getElementById("i").files=dt.files;document.getElementById("f").submit();</script>'
+    } > "$page"
+    rm -f "$tmp"
+    google-chrome-stable --new-window "file://$page" >/dev/null 2>&1 &
+    # the page is read once Chrome has it; clean up later
+    (sleep 60; rm -f "$page") >/dev/null 2>&1 &
+    ;;
+  zoom)
+    z=$(hyprctl getoption cursor:zoom_factor 2>/dev/null | awk '/float/{print $2}')
+    if awk "BEGIN{exit !(${z:-1} > 1.05)}"; then
+      hyprctl eval 'hl.config({ cursor = { zoom_factor = 1 } })' >/dev/null
+    else
+      hyprctl eval 'hl.config({ cursor = { zoom_factor = 2 } })' >/dev/null
+      note "Magnifier on: tap the magnifier again to turn it off" zoom-in
+    fi
+    ;;
+  note)
+    gtk-launch "$SEPIA" >/dev/null 2>&1 &
+    ;;
+  pick)
+    settle
+    note "Tap a colour. Tap the pen button to cancel." color-picker
+    c=$(timeout 20 hyprpicker -a -f hex 2>/dev/null) && [ -n "$c" ] && note "Colour $c copied" color-picker
+    ;;
+  holdclick)
+    mkdir -p "$(dirname "$CONF")"
+    [ -s "$CONF" ] || echo '{}' > "$CONF"
+    now=$(jq -r '.penHoldClick // false' "$CONF")
+    new=$([ "$now" = true ] && echo false || echo true)
+    jq --argjson v "$new" '.penHoldClick = $v' "$CONF" > "$CONF.new" && mv "$CONF.new" "$CONF"
+    hyprctl eval "hl.config({ plugin = { stylus = { hold_click = $new } } })" >/dev/null
+    if [ "$new" = true ]; then note "Press and hold the pen for a right click: on"; else note "Press and hold: off (instant ink)"; fi
+    ;;
+  button)
+    mkdir -p "$(dirname "$CONF")"
+    [ -s "$CONF" ] || echo '{}' > "$CONF"
+    now=$(jq -r '.penButton // "slides"' "$CONF")
+    new=$([ "$now" = media ] && echo slides || echo media)
+    jq --arg v "$new" '.penButton = $v' "$CONF" > "$CONF.new" && mv "$CONF.new" "$CONF"
+    if [ "$new" = media ]; then note "Pen button: click play/pause, double click next track"
+    else note "Pen button: click next slide, double click previous slide"; fi
+    ;;
+  kbd)
+    # the keyboard card: kbd connect|later <name>, read by omarchy-bt-hid
+    case "${2:-}" in connect|later) ;; *) exit 1 ;; esac
+    printf '%s' "${3:-}" > "/run/omarchy-pen/req/.$2" && mv "/run/omarchy-pen/req/.$2" "/run/omarchy-pen/req/$2"
+    ;;
+  cancel)
+    pkill -u "$(id -u)" -x hyprpicker; pkill -u "$(id -u)" -x slurp; pkill -u "$(id -u)" -x satty
+    exit 0
+    ;;
+  state)
+    z=$(hyprctl getoption cursor:zoom_factor 2>/dev/null | awk '/float/{print $2}')
+    h=$(jq -r '.penHoldClick // false' "$CONF" 2>/dev/null || echo false)
+    zoom=$(awk "BEGIN{print (${z:-1} > 1.05) ? \"true\" : \"false\"}")
+    # battery and charging come from omarchy-bt-hid
+    bat=$(jq -r '.battery // "null"' /run/omarchy-pen/state.json 2>/dev/null || echo null)
+    chg=$(jq -r 'if .charging == null then "null" else .charging end' /run/omarchy-pen/state.json 2>/dev/null || echo null)
+    btn=$(jq -r '.penButton // "slides"' "$CONF" 2>/dev/null || echo slides)
+    echo "{\"zoom\":$zoom,\"holdClick\":${h:-false},\"battery\":${bat:-null},\"charging\":${chg:-null},\"button\":\"${btn:-slides}\"}"
+    ;;
+  *)
+    sed -n '2,20p' "$0"
+    exit 1
+    ;;
+esac

@@ -1,0 +1,10 @@
+*.so
+*.bak*
+build/
+__pycache__/
+*.pyc
+.DS_Store
+
+input-method/omarchy-tablet-imd
+input-method/input-method-v2-client-protocol.h
+input-method/input-method-v2-protocol.c

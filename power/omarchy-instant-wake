@@ -1,0 +1,35 @@
+#!/bin/sh
+BL=/sys/class/backlight/backlight
+STATE_DIR=/run/omarchy-power
+TARGET_USER="$(id -un 1000 2>/dev/null || echo "${SUDO_USER:-root}")"
+case "$1" in
+  post)
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    chown "$TARGET_USER:video" "$STATE_DIR" 2>/dev/null || true
+    chmod 0775 "$STATE_DIR" 2>/dev/null || true
+    rm -f "$STATE_DIR/screen-off" 2>/dev/null || true
+    awk '{printf "%d", $1 * 1000}' /proc/uptime > "$STATE_DIR/last-wake" 2>/dev/null || true
+    chown "$TARGET_USER:video" "$STATE_DIR/last-wake" 2>/dev/null || true
+    chmod 0664 "$STATE_DIR/last-wake" 2>/dev/null || true
+
+    MAX=$(cat "$BL/max_brightness" 2>/dev/null || echo 100)
+    SAVED=$(cat "$STATE_DIR/saved-brightness" 2>/dev/null || echo 70)
+    [ "$SAVED" -lt 15 ] 2>/dev/null && SAVED=70
+    [ "$SAVED" -gt "$MAX" ] 2>/dev/null && SAVED=$MAX
+
+    echo 0 > "$BL/bl_power" 2>/dev/null || true
+    echo "$SAVED" > "$BL/brightness" 2>/dev/null || true
+
+    SIG=$(ls -t /run/user/1000/hypr/ 2>/dev/null | head -n1)
+    if [ -n "$SIG" ]; then
+      runuser -u "$TARGET_USER" -- env XDG_RUNTIME_DIR=/run/user/1000 HYPRLAND_INSTANCE_SIGNATURE="$SIG" hyprctl eval 'hl.dispatch(hl.dsp.dpms("on"))' >/dev/null 2>&1 || true
+    fi
+    echo 0 > "$BL/bl_power" 2>/dev/null || true
+    echo "$SAVED" > "$BL/brightness" 2>/dev/null || true
+    sleep 0.25
+    echo 0 > "$BL/bl_power" 2>/dev/null || true
+    echo "$SAVED" > "$BL/brightness" 2>/dev/null || true
+    logger -t omarchy-instant-wake "restored display after s2idle brightness=$SAVED"
+    ;;
+esac
+exit 0

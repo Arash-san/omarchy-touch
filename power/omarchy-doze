@@ -1,0 +1,31 @@
+#!/bin/sh
+# Deep sleep (s2idle) for a lock screen that has been dark for a while.
+#
+# The lock (lock-explorer Service.qml, dozeTimer) calls this one minute after
+# it blanks the panel. Without it only the power key and the cover put the
+# tablet to sleep: a lock from the menu, or a wake nobody answered, sat fully
+# awake behind a black screen until the battery was empty.
+#
+# It stays awake when:
+#   - Omarchy's "Stay Awake" toggle is on (omarchy-toggle-idle stay-awake);
+#   - the USB port is a configured gadget on a computer (the controller cannot
+#     sleep then, and the USB shell would drop);
+#   - sound is playing.
+note() { logger -t omarchy-doze "$1"; }
+
+if [ -f "$HOME/.local/state/omarchy/indicators/stay-awake" ]; then
+  note "skip: stay-awake is on"
+  exit 0
+fi
+if [ "$(cat /sys/class/udc/11201000.usb/state 2>/dev/null)" = "configured" ]; then
+  note "skip: connected to a USB host"
+  exit 0
+fi
+if grep -qs "state: RUNNING" /proc/asound/card*/pcm*/sub*/status; then
+  note "skip: sound is playing"
+  exit 0
+fi
+
+note "lock screen dark: suspending"
+systemctl suspend >/dev/null 2>&1 || sudo -n /usr/bin/systemctl suspend >/dev/null 2>&1 || true
+exit 0

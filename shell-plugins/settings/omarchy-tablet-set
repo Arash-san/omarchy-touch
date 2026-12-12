@@ -1,0 +1,20 @@
+#!/bin/bash
+# omarchy-tablet-set: the few settings Omarchy Settings changes that live in
+# Omarchy's own shell.json, written the way Omarchy's tools write it.
+#
+#   omarchy-tablet-set idle-lock <seconds>    lock by itself after this long without input; 0 = never
+
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+export PATH="$OMARCHY_PATH/bin:$PATH"
+
+case "$1" in
+  idle-lock)
+    [[ $2 =~ ^[0-9]+$ ]] || { echo "omarchy-tablet-set: seconds expected" >&2; exit 2; }
+    source "$OMARCHY_PATH/bin/omarchy-shell-config"
+    commit "$NORMALIZE | .idle.lock = \$v" --argjson v "$2"
+    ;;
+  *)
+    echo "usage: omarchy-tablet-set idle-lock <seconds>" >&2
+    exit 2
+    ;;
+esac

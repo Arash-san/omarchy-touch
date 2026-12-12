@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "arash.pen",
+  "name": "Pen button",
+  "version": "1.0.0",
+  "author": "Arash Ahmadi",
+  "license": "MIT",
+  "description": "A pen button at the right edge that appears when the pen comes near, with a toolbox: easy jot, partial screenshot, circle to search, magnifier, new note, colour picker and press-and-hold right click.",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Pen.qml"
+  }
+}

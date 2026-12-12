@@ -1,0 +1,91 @@
+#!/bin/sh
+# Instant iPad/Android-style Power button for TB373FU:
+#   - Screen ON  -> <6ms backlight blackout + DPMS off + secure lock + s2idle sleep (when unplugged from PC USB)
+#   - Screen OFF or just woke (<2.5s) -> instant DPMS + backlight ON straight to lock screen
+BL=/sys/class/backlight/backlight
+STATE_DIR=/run/omarchy-power
+TARGET_USER="$(id -un 1000 2>/dev/null || echo "${SUDO_USER:-root}")"
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+MAX=$(cat "$BL/max_brightness" 2>/dev/null || echo 100)
+NOW_MS=$(awk '{printf "%d", $1 * 1000}' /proc/uptime)
+WAKE_MS=$(cat "$STATE_DIR/last-wake" 2>/dev/null || echo 0)
+
+hypr_cmd() {
+  SIG="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t /run/user/1000/hypr/ 2>/dev/null | head -n1)}"
+  [ -n "$SIG" ] || return 0
+  if [ "$(id -u)" = "1000" ]; then
+    XDG_RUNTIME_DIR=/run/user/1000 HYPRLAND_INSTANCE_SIGNATURE="$SIG" hyprctl "$@" >/dev/null 2>&1 || true
+  else
+    runuser -u "$TARGET_USER" -- env XDG_RUNTIME_DIR=/run/user/1000 HYPRLAND_INSTANCE_SIGNATURE="$SIG" hyprctl "$@" >/dev/null 2>&1 || true
+  fi
+}
+
+lock_screen() {
+  WAY_SOCK="${WAYLAND_DISPLAY:-$(ls /run/user/1000/wayland-* 2>/dev/null | grep -v '\.lock$' | head -n1 | xargs -r basename)}"
+  SIG="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t /run/user/1000/hypr/ 2>/dev/null | head -n1)}"
+  if [ "$(id -u)" = "1000" ]; then
+    OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}" XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY="$WAY_SOCK" HYPRLAND_INSTANCE_SIGNATURE="$SIG" omarchy-shell lock lock >/dev/null 2>&1 || true
+  else
+    runuser -u "$TARGET_USER" -- env OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}" XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY="$WAY_SOCK" HYPRLAND_INSTANCE_SIGNATURE="$SIG" omarchy-shell lock lock >/dev/null 2>&1 || true
+  fi
+}
+
+restore_display() {
+  rm -f "$STATE_DIR/screen-off" 2>/dev/null || true
+  SAVED=$(cat "$STATE_DIR/saved-brightness" 2>/dev/null || echo 70)
+  [ "$SAVED" -lt 15 ] 2>/dev/null && SAVED=70
+  [ "$SAVED" -gt "$MAX" ] 2>/dev/null && SAVED=$MAX
+  echo 0 > "$BL/bl_power" 2>/dev/null || true
+  echo "$SAVED" > "$BL/brightness" 2>/dev/null || true
+  hypr_cmd eval 'hl.dispatch(hl.dsp.dpms("on"))'
+  echo 0 > "$BL/bl_power" 2>/dev/null || true
+  echo "$SAVED" > "$BL/brightness" 2>/dev/null || true
+  sleep 0.25
+  echo 0 > "$BL/bl_power" 2>/dev/null || true
+  echo "$SAVED" > "$BL/brightness" 2>/dev/null || true
+}
+
+# 1. Single-flight lock so rapid double-presses never race
+exec 9>"$STATE_DIR/sleep.lock"
+flock -n 9 || exit 0
+
+# 2. Absorb any trailing Power keypress right after s2idle resume (<2.5s)
+if [ "$WAKE_MS" -gt 0 ] 2>/dev/null && [ $((NOW_MS - WAKE_MS)) -lt 2500 ]; then
+  logger -t omarchy-instant-sleep "action=wake reason=post-resume-debounce dt_ms=$((NOW_MS - WAKE_MS))"
+  restore_display
+  exit 0
+fi
+
+# 3. Check if display is currently dark (explicit state marker, backlight off, OR DRM DPMS off) -> turn ON!
+CUR_BL=$(cat "$BL/brightness" 2>/dev/null || echo 0)
+CUR_PWR=$(cat "$BL/bl_power" 2>/dev/null || echo 0)
+DRM_DPMS=$(cat /sys/class/drm/card*-DSI-1/dpms 2>/dev/null | head -n1)
+HAS_MARKER=0
+[ -f "$STATE_DIR/screen-off" ] && HAS_MARKER=1
+
+if [ "$HAS_MARKER" -eq 1 ] || [ "$CUR_PWR" -ne 0 ] 2>/dev/null || [ "$CUR_BL" -eq 0 ] 2>/dev/null || [ "$DRM_DPMS" = "Off" ]; then
+  logger -t omarchy-instant-sleep "action=wake marker=$HAS_MARKER bl_power=$CUR_PWR brightness=$CUR_BL dpms=$DRM_DPMS"
+  restore_display
+  exit 0
+fi
+
+# 4. Screen is ON -> record state, save brightness & INSTANT (<6ms) blackout!
+logger -t omarchy-instant-sleep "action=sleep bl_power=$CUR_PWR brightness=$CUR_BL dpms=$DRM_DPMS"
+echo "$NOW_MS" > "$STATE_DIR/screen-off" 2>/dev/null || true
+[ "$CUR_BL" -gt 5 ] 2>/dev/null && echo "$CUR_BL" > "$STATE_DIR/saved-brightness" 2>/dev/null || true
+echo 4 > "$BL/bl_power" 2>/dev/null || true
+echo 0 > "$BL/brightness" 2>/dev/null || true
+
+# 5. Cut DRM DPMS scanout + lock session immediately
+hypr_cmd eval 'hl.dispatch(hl.dsp.dpms("off"))'
+lock_screen
+
+# 6. Enter s2idle deep sleep when NOT tethered to a USB host PC
+#    (MediaTek mtu3 USB gadget returns -16 EBUSY in s2idle when state=configured,
+#     so when plugged into PC USB we stay cleanly in screen-off + DPMS-off + locked.)
+UDC_STATE=$(cat /sys/class/udc/11201000.usb/state 2>/dev/null || echo "")
+if [ "$UDC_STATE" != "configured" ]; then
+  systemctl suspend >/dev/null 2>&1 || sudo -n /usr/bin/systemctl suspend >/dev/null 2>&1 || true
+fi
+exit 0

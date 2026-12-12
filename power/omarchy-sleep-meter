@@ -1,0 +1,27 @@
+#!/bin/sh
+# systemd system-sleep hook: what each sleep cost, from the fuel gauge.
+# Journal tag "sleep-meter":
+#   slept=<s> used=<mAh> avg=<mA> status=<before>-><after> wake_irq=<n>
+# Read with: journalctl -t sleep-meter
+B=/sys/class/power_supply/mm8013
+S=/run/omarchy-sleep-meter
+
+case "$1" in
+pre)
+  echo "$(date +%s) $(cat $B/charge_now 2>/dev/null) $(cat $B/status 2>/dev/null)" > "$S"
+  ;;
+post)
+  [ -s "$S" ] || exit 0
+  read -r t0 c0 st0 < "$S"
+  : > "$S"
+  t1=$(date +%s)
+  c1=$(cat $B/charge_now 2>/dev/null)
+  [ -n "$t0" ] && [ -n "$c0" ] && [ -n "$c1" ] || exit 0
+  dt=$((t1 - t0))
+  [ "$dt" -gt 0 ] || exit 0
+  used=$((c0 - c1))
+  avg=$((used * 3600 / dt / 1000))
+  logger -t sleep-meter "slept=${dt}s used=$((used / 1000))mAh avg=${avg}mA status=${st0}->$(cat $B/status 2>/dev/null) wake_irq=$(cat /sys/power/pm_wakeup_irq 2>/dev/null)"
+  ;;
+esac
+exit 0

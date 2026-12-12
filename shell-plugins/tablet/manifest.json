@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "arash.tablet",
+  "name": "Tablet Touch & Keyboard",
+  "version": "1.0.0",
+  "author": "Arash Ahmadi",
+  "license": "MIT",
+  "description": "Omarchy-native floating/pinnable auto-show touch keyboard (Wayland input-method-v2 + uinput) and bottom-left touch navigation bar.",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Tablet.qml"
+  }
+}

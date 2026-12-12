@@ -1,0 +1,12 @@
+[Unit]
+Description=Lenovo pen button as a remote (Bluetooth LE)
+After=bluetooth.service omarchy-bt-addr.service
+Wants=bluetooth.service
+
+[Service]
+ExecStart=/usr/local/bin/omarchy-pen-remote
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
